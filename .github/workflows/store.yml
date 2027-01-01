@@ -1,0 +1,49 @@
+# 저장소 만들기 · 잠그기 (손으로 눌렀을 때만)
+# - 새 저장소는 늘 비공개 · 그 안에서는 Actions 꺼 둠
+# - 남의 액션 안 씀 · 로그(공개)에는 번호와 결과만 · 토큰은 이 한 단계에서만
+name: store
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency: store
+jobs:
+  store:
+    if: github.repository == 'meinvier/4' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - shell: bash
+        env:
+          TOKEN: ${{ secrets.STORE_ADMIN }}
+        run: |
+          set -uo pipefail
+          OWNER=meinvier
+          REPOS=(vier-design vier-post-1 vier-img-1)
+          [ -n "$TOKEN" ] || { echo "STORE_ADMIN 이 없음"; exit 1; }
+          T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+          printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" > "$T/h"; chmod 600 "$T/h"; unset TOKEN
+          # api 방법 주소 [본문] → 상태 번호 (답은 $T/out 에만)
+          api() { curl -sS -m 30 -K "$T/h" -o "$T/out" -w '%{http_code}' -X "$1" -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' ${3:+-d "$3"} "https://api.github.com$2" 2>/dev/null; }
+          bad=0
+          c=$(api GET /user); [ "$c" = 200 ] || { echo "토큰이 안 됨 ($c)"; exit 1; }
+          [ "$(jq -r .login "$T/out")" = "$OWNER" ] || { echo "다른 계정의 토큰이라 멈춤"; exit 1; }
+          n=0
+          for r in "${REPOS[@]}"; do
+            n=$((n+1)); c=$(api GET "/repos/$OWNER/$r"); how=있음
+            if [ "$c" = 404 ]; then
+              c=$(api POST /user/repos "$(jq -nc --arg n "$r" '{name:$n,private:true,auto_init:true,has_issues:false,has_wiki:false,has_projects:false}')"); how=만듦
+              [ "$c" = 201 ] || { echo "$n: 못 만듦 ($c)"; bad=1; continue; }
+              c=$(api GET "/repos/$OWNER/$r")
+            fi
+            [ "$c" = 200 ] || { echo "$n: 못 읽음 ($c)"; bad=1; continue; }
+            p=$(jq -r .private "$T/out"); a=$(api PUT "/repos/$OWNER/$r/actions/permissions" '{"enabled":false}')
+            echo "$n: $how · 비공개 $p · Actions 끔 $a"
+            [ "$p" = true ] && [ "$a" = 204 ] || bad=1
+          done
+          # 이 저장소(껍데기): 남의 액션 금지 · 기본 토큰은 읽기만
+          a=$(api PUT "/repos/$OWNER/4/actions/permissions" '{"enabled":true,"allowed_actions":"selected"}')
+          b=$(api PUT "/repos/$OWNER/4/actions/permissions/selected-actions" '{"github_owned_allowed":true,"verified_allowed":false,"patterns_allowed":[]}')
+          w=$(api PUT "/repos/$OWNER/4/actions/permissions/workflow" '{"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}')
+          echo "껍데기: 남의 액션 금지 $a/$b · 기본 토큰 읽기만 $w"
+          [ "$a$b$w" = 204204204 ] || bad=1
+          exit $bad
