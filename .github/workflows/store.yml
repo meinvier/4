@@ -1,9 +1,12 @@
-# 저장소 만들기 · 잠그기 (손으로 눌렀을 때만)
+# 저장소 저절로 만들기 (6시간마다 · 손으로도)
+# - 글 · 사진 저장소가 700MB 를 넘으면 다음 번호를 미리 만듦 (…-1 → …-2 → …) · 지우거나 바꾸는 일은 안 함
 # - 새 저장소는 늘 비공개 · 그 안에서는 Actions 꺼 둠
 # - 남의 액션 안 씀 · 로그(공개)에는 번호와 결과만 · 토큰은 이 한 단계에서만
 name: store
 on:
   workflow_dispatch:
+  schedule:
+    - cron: '23 */6 * * *'
 permissions: {}
 concurrency: store
 jobs:
@@ -18,7 +21,9 @@ jobs:
         run: |
           set -uo pipefail
           OWNER=meinvier
-          REPOS=(vier-design vier-post-1 vier-img-1)
+          ONE=(vier-design)              # 하나만 있으면 되는 것
+          MANY=(vier-post vier-img)      # 차면 번호가 늘어나는 것
+          FULL=700000                    # KB
           [ -n "$TOKEN" ] || { echo "STORE_ADMIN 이 없음"; exit 1; }
           T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
           printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" > "$T/h"; chmod 600 "$T/h"; unset TOKEN
@@ -27,19 +32,34 @@ jobs:
           bad=0
           c=$(api GET /user); [ "$c" = 200 ] || { echo "토큰이 안 됨 ($c)"; exit 1; }
           [ "$(jq -r .login "$T/out")" = "$OWNER" ] || { echo "다른 계정의 토큰이라 멈춤"; exit 1; }
-          n=0
-          for r in "${REPOS[@]}"; do
-            n=$((n+1)); c=$(api GET "/repos/$OWNER/$r"); how=있음
-            if [ "$c" = 404 ]; then
-              c=$(api POST /user/repos "$(jq -nc --arg n "$r" '{name:$n,private:true,auto_init:true,has_issues:false,has_wiki:false,has_projects:false}')"); how=만듦
-              [ "$c" = 201 ] || { echo "$n: 못 만듦 ($c)"; bad=1; continue; }
-              c=$(api GET "/repos/$OWNER/$r")
-            fi
-            [ "$c" = 200 ] || { echo "$n: 못 읽음 ($c)"; bad=1; continue; }
-            p=$(jq -r .private "$T/out"); a=$(api PUT "/repos/$OWNER/$r/actions/permissions" '{"enabled":false}')
-            echo "$n: $how · 비공개 $p · Actions 끔 $a"
-            [ "$p" = true ] && [ "$a" = 204 ] || bad=1
+          # 늘 비공개로 만들고 그 안의 Actions 는 끔
+          make() {
+            c=$(api POST /user/repos "$(jq -nc --arg n "$1" '{name:$n,private:true,auto_init:true,has_issues:false,has_wiki:false,has_projects:false}')")
+            [ "$c" = 201 ] && [ "$(jq -r .private "$T/out")" = true ] || { echo "$2: 못 만듦 ($c)"; bad=1; return; }
+            a=$(api PUT "/repos/$OWNER/$1/actions/permissions" '{"enabled":false}'); [ "$a" = 204 ] || bad=1
+            echo "$2: 만듦 · 비공개 · Actions 끔 $a"
+          }
+          for r in "${ONE[@]}"; do
+            c=$(api GET "/repos/$OWNER/$r")
+            case "$c" in
+              404) make "$r" 원본 ;;
+              200) [ "$(jq -r .private "$T/out")" = true ] && echo "원본: 있음 · 비공개" || { echo "원본: 공개로 되어 있음!"; bad=1; } ;;
+              *) echo "원본: 못 읽음 ($c)"; bad=1 ;;
+            esac
           done
+          k=0
+          for s in "${MANY[@]}"; do
+            k=$((k+1)); n=0; size=0; c=200
+            # 마지막 번호 찾기 (404 일 때만 '없음' · 다른 오류면 아무것도 안 만듦)
+            while [ "$n" -lt 99 ]; do
+              c=$(api GET "/repos/$OWNER/$s-$((n+1))"); [ "$c" = 200 ] || break
+              n=$((n+1)); size=$(jq -r .size "$T/out")
+            done
+            [ "$c" = 404 ] || { echo "$k: 못 읽음 ($c)"; bad=1; continue; }
+            if [ "$n" = 0 ] || [ "$size" -ge "$FULL" ]; then make "$s-$((n+1))" "$k-$((n+1))"; else echo "$k: $n 번까지 · $((size*100/FULL))% 참"; fi
+          done
+          # 오래 조용해도 이 예약이 저절로 꺼지지 않게
+          api PUT "/repos/$OWNER/4/actions/workflows/store.yml/enable" >/dev/null
           # 이 저장소(껍데기): 남의 액션 금지 · 기본 토큰은 읽기만
           a=$(api PUT "/repos/$OWNER/4/actions/permissions" '{"enabled":true,"allowed_actions":"selected"}')
           b=$(api PUT "/repos/$OWNER/4/actions/permissions/selected-actions" '{"github_owned_allowed":true,"verified_allowed":false,"patterns_allowed":[]}')
